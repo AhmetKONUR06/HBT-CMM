@@ -24,11 +24,6 @@ GDT_TYPES = ["DIST", "DIA", "TP", "PERP", "PAR", "FLAT", "PROF", "CONC", "RAD", 
 
 
 def detect_fcf_box_and_symbol(img_arr: np.ndarray):
-    """
-    Goruntude GD&T Kontrol Cercevesini (FCF) bulur.
-    Geri donus: (fcf_y_top, fcf_y_bottom, gdt_symbol)
-    Eger cerceve yoksa (None, None, "") doner.
-    """
     try:
         if img_arr is None or img_arr.size == 0:
             return None, None, ""
@@ -38,13 +33,11 @@ def detect_fcf_box_and_symbol(img_arr: np.ndarray):
         if h < 14 or w < 24:
             return None, None, ""
 
-        # Yatay uzun cizgileri bul (FCF ust ve alt kenarlari)
         row_sums = np.sum(binary, axis=1)
         long_h = np.where(row_sums > w * 0.35)[0]
         if len(long_h) < 2:
             return None, None, ""
 
-        # Birbirine yakin yatay pikselleri grupla
         h_bars = []
         grp = [int(long_h[0])]
         for y in long_h[1:]:
@@ -58,13 +51,11 @@ def detect_fcf_box_and_symbol(img_arr: np.ndarray):
         if len(h_bars) < 2:
             return None, None, ""
 
-        # En belirgin FCF yatay ciftini bul (aralarinda makul yukseklik olan)
         fcf_y1, fcf_y2 = None, None
         for i in range(len(h_bars) - 1):
             y1 = h_bars[i]
             y2 = h_bars[i + 1]
             if 14 <= (y2 - y1) <= h * 0.85:
-                # Bu aralikta dikey bolme cizgileri var mi kontrol et
                 sub_bin = binary[y1:y2 + 1, :]
                 col_sums = np.sum(sub_bin, axis=0)
                 v_cols = np.where(col_sums > (y2 - y1) * 0.72)[0]
@@ -75,7 +66,6 @@ def detect_fcf_box_and_symbol(img_arr: np.ndarray):
         if fcf_y1 is None or fcf_y2 is None:
             return None, None, ""
 
-        # Dikey bolme cizgilerini grupla
         sub_bin = binary[fcf_y1:fcf_y2 + 1, :]
         col_sums = np.sum(sub_bin, axis=0)
         v_raw = np.where(col_sums > (fcf_y2 - fcf_y1) * 0.72)[0]
@@ -92,7 +82,6 @@ def detect_fcf_box_and_symbol(img_arr: np.ndarray):
         if len(v_bars) < 2:
             return fcf_y1, fcf_y2, ""
 
-        # Ilk kutucugun icini kirp (sembol bolgesi)
         x1 = v_bars[0] + 3
         x2 = v_bars[1] - 3
         y1 = fcf_y1 + 3
@@ -101,7 +90,6 @@ def detect_fcf_box_and_symbol(img_arr: np.ndarray):
             return fcf_y1, fcf_y2, ""
 
         cell = binary[y1:y2, x1:x2]
-        # Bos kenarlari kirp (tight bounding box)
         ys, xs = np.where(cell > 0)
         if len(ys) < 6 or len(xs) < 6:
             return fcf_y1, fcf_y2, ""
@@ -110,7 +98,6 @@ def detect_fcf_box_and_symbol(img_arr: np.ndarray):
         if sh < 5 or sw < 5:
             return fcf_y1, fcf_y2, ""
 
-        # Geometrik ozellik cikarimi
         bottom_row = np.sum(sym[int(sh * 0.78):, :], axis=1)
         has_bottom = (np.max(bottom_row) > sw * 0.65) if len(bottom_row) > 0 else False
 
@@ -123,23 +110,18 @@ def detect_fcf_box_and_symbol(img_arr: np.ndarray):
         mid_row = np.sum(sym[int(sh * 0.40):max(int(sh * 0.40) + 1, int(sh * 0.60)), :], axis=1)
         has_mid_h = (np.max(mid_row) > sw * 0.65) if len(mid_row) > 0 else False
 
-        # 1. Diklik (PERP): Alt yatay cizgi + orta dikey cizgi
         if has_bottom and has_mid_v and not has_top:
             return fcf_y1, fcf_y2, "PERP"
 
-        # 2. Yuzey Profili (PROF - yarim daire) vs Duzluk (FLAT - paralelkenar):
-        # Yarim dairede alt yatay taban vardir, ustte tek tepe noktasi daralir (ust genislik < sw * 0.45)
         if has_bottom and not has_mid_v:
             top_width = np.sum(sym[:max(1, int(sh * 0.25)), :]) / max(1, int(sh * 0.25))
             if top_width < sw * 0.52:
                 return fcf_y1, fcf_y2, "PROF"
             return fcf_y1, fcf_y2, "FLAT"
 
-        # 3. Konum (TP - arti ve daire): Orta dikey + orta yatay cizgi, alt taban yok
         if has_mid_v and has_mid_h and not has_bottom and not has_top:
             return fcf_y1, fcf_y2, "TP"
 
-        # 4. Paralellik (PAR - //): Taban ve orta yatay yok, egik paralel cizgiler
         if not has_bottom and not has_mid_h:
             return fcf_y1, fcf_y2, "PAR"
 
@@ -149,44 +131,33 @@ def detect_fcf_box_and_symbol(img_arr: np.ndarray):
 
 
 def normalize_metrology_text(text: str, is_gdt: bool = False) -> str:
-    """OCR kaynakli sembol hatalarini temizler."""
-    s = " ".join(text.replace("
-", " ").split())
+    s = " ".join(text.split())
     if not s:
         return ""
 
-    # OCR'in Ø yerine okudugu 0 karakterini duzelt:
-    # Orn: "044.45" -> "Ø44.45", "0100" -> "Ø100", "8X08" -> "8X Ø8"
-    # Ondalikli 0.08 veya 0.15 gibi sayilara (0. ile baslayanlara) dokunma!
     s = re.sub(r"(?:^|(?<=\s)|(?<=X)|(?<=x))0(?=[1-9]\d*(?:[.,]\d+)?)", "Ø", s)
 
     if is_gdt:
-        # FCF icinde OCR'in diklik/sembol yerine okudugu bastaki tek '1', 'I', '|' karakterlerini sil
-        s = re.sub(r"^[1Il|/\]+\s*(?=[Ø0]?\d)", "", s)
-        # TP icinde OCR'in Ø0.1 yerine 00.1 veya 00.15 okudugu durumlari duzelt
-        s = re.sub(r"0(0[.,]\d+)", r"Ø", s)
+        s = re.sub(r"^[1Il|/\\]+\s*(?=[Ø0]?\d)", "", s)
+        s = re.sub(r"\b0(0[.,]\d+)", r"Ø\1", s)
 
     return s
 
 
 def parse_tolerances(text_part: str):
-    """PC-DMIS kurallarina gore Nominal, +Tol ve -Tol ayristirir."""
     nominal, plus_tol, minus_tol = "", "", ""
 
-    # 1. Simetrik tolerans: 50 ±0.2 veya R3 ±0.8
     pm = re.search(r"(\d+(?:[.,]\d+)?)\s*[±]\s*(\d+(?:[.,]\d+)?)", text_part)
     if pm:
         nominal = pm.group(1).replace(",", ".")
         plus_tol = minus_tol = pm.group(2).replace(",", ".")
         return nominal, plus_tol, minus_tol
 
-    # 2. Cift isaretli toleranslar (+0.15 -0.03 | +0.1 +0.05 | -0.1 -0.2 | +0.1 0)
-    # Once nominal sayiyi bul, sonra kalan kisimda iki tolerans degeri ara
     nom_match = re.search(r"(?:[Ø⌀R]\s*)?(\d+(?:[.,]\d+)?)", text_part)
     if nom_match:
         nominal = nom_match.group(1).replace(",", ".")
         rest = text_part[nom_match.end():]
-        tol_tokens = re.findall(r"([+-]\s*\d+(?:[.,]\d+)?|0)", rest)
+        tol_tokens = re.findall(r"([+-]\s*\d+(?:[.,]\d+)?|\b0\b)", rest)
         if len(tol_tokens) >= 2:
             try:
                 v1 = float(tol_tokens[0].replace(" ", "").replace(",", "."))
@@ -200,7 +171,6 @@ def parse_tolerances(text_part: str):
             except ValueError:
                 pass
 
-    # 3. Tek sayi
     if nominal:
         return nominal, plus_tol, minus_tol
     num = re.search(r"(\d+(?:[.,]\d+)?)", text_part)
@@ -210,11 +180,9 @@ def parse_tolerances(text_part: str):
 
 
 def extract_datums(text_part: str) -> str:
-    """Datum harflerini ayiklar, (M), (L), (S), (P) modifikatörlerini ayirir."""
     cleaned = re.sub(r"[ⓂⓁⓈⓅ]|\([MLSP]\)", " ", text_part)
-    # Tek basina duran M veya L harfi son karakterse ve onunde sayi varsa malzeme durumudur
-    cleaned = re.sub(r"(?<=\d)\s*[MLSP]", " ", cleaned)
-    tokens = re.findall(r"([A-Z])", cleaned)
+    cleaned = re.sub(r"(?<=\d)\s*[MLSP]\b", " ", cleaned)
+    tokens = re.findall(r"\b([A-Z])\b", cleaned)
     filtered = [d for d in tokens if d not in ("R", "X", "M", "L", "S", "P")]
     return "-".join(dict.fromkeys(filtered)) if filtered else ""
 
@@ -248,12 +216,10 @@ def detect_gdt_from_text(text: str) -> str:
 
 
 def build_metrology_entries(dim_text: str, gdt_text: str, visual_gdt: str) -> list:
-    """Olcu metni ve GD&T metninden 1 veya 2 (ana + _01) tablo kaydi olusturur."""
     entries = []
     dim_clean = normalize_metrology_text(dim_text, is_gdt=False)
     gdt_clean = normalize_metrology_text(gdt_text, is_gdt=True)
 
-    # Durum 1: Hem olcu hem GD&T var (Orn: ustte Ø44.45 +0.15 -0.03, altta PERP 0.08 M A)
     if dim_clean and gdt_clean:
         d_type = detect_dimension_type(dim_clean)
         nom1, p1, m1 = parse_tolerances(dim_clean)
@@ -278,7 +244,6 @@ def build_metrology_entries(dim_text: str, gdt_text: str, visual_gdt: str) -> li
         })
         return entries
 
-    # Durum 2: Sadece GD&T cercevesi secilmis
     if gdt_clean and not dim_clean:
         g_type = visual_gdt if visual_gdt else detect_gdt_from_text(gdt_clean)
         if not g_type:
@@ -295,7 +260,6 @@ def build_metrology_entries(dim_text: str, gdt_text: str, visual_gdt: str) -> li
         })
         return entries
 
-    # Durum 3: Sadece normal olcu secilmis (veya FCF tespit edilemedi ama metinde GD&T var)
     text_only = dim_clean
     g_type = visual_gdt if visual_gdt else detect_gdt_from_text(text_only)
     if g_type:
@@ -431,7 +395,7 @@ class DrawingGraphicsView(QGraphicsView):
 class HBTCMMApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("HBT-CMM v3 | Teknik Resim Balonlama & PC-DMIS Metroloji İstasyonu")
+        self.setWindowTitle("HBT-CMM v3.1 | Teknik Resim Balonlama & PC-DMIS Metroloji İstasyonu")
         self.resize(1520, 920)
         self.pdf_doc = None
         self.pdf_path = ""
@@ -450,7 +414,6 @@ class HBTCMMApp(QMainWindow):
         main_layout.setContentsMargins(6, 4, 6, 6)
         main_layout.setSpacing(4)
 
-        # Sabit yukseklikli kompakt ust arac cubugu (gereksiz bosluk yok)
         toolbar_frame = QFrame()
         toolbar_frame.setFixedHeight(42)
         toolbar = QHBoxLayout(toolbar_frame)
@@ -582,7 +545,6 @@ class HBTCMMApp(QMainWindow):
             scene_rect.right() / self.scale_factor, scene_rect.bottom() / self.scale_factor,
         )
 
-        # Yuksek cozunurlukte kirpilmis goruntuden FCF sinirlari ve GD&T sembolu tespiti
         clip_pix = page.get_pixmap(dpi=400, clip=pdf_rect)
         img_arr = np.frombuffer(clip_pix.samples, dtype=np.uint8).reshape(
             clip_pix.height, clip_pix.width, clip_pix.n
@@ -592,10 +554,8 @@ class HBTCMMApp(QMainWindow):
 
         fcf_y1, fcf_y2, visual_gdt = detect_fcf_box_and_symbol(img_arr)
 
-        # 1. Vektorel PDF metni varsa kelime/blok bazli Y koordinati ile ayir
         words = page.get_text("words", clip=pdf_rect)
         if words:
-            # words -> (x0, y0, x1, y1, "word", block, line, word_no)
             scale_400 = 400.0 / 72.0
             dim_words = []
             gdt_words = []
@@ -607,13 +567,11 @@ class HBTCMMApp(QMainWindow):
                     dim_words.append(w[4])
             return " ".join(dim_words), " ".join(gdt_words), visual_gdt
 
-        # 2. OCR ile oku ve FCF Y-sinirlarina gore olcu / GD&T olarak ayir
         if OCR_ENGINE is not None:
             result, _ = OCR_ENGINE(img_arr)
             if result:
                 dim_tokens = []
                 gdt_tokens = []
-                # Soldan saga ve yukaridan asagiya makul sirada birlestir
                 sorted_res = sorted(result, key=lambda r: (int(r[0][0][1] // 12), r[0][0][0]))
                 for item in sorted_res:
                     box = item[0]
