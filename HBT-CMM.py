@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QFileDialog, QTableWidget, QTableWidgetItem,
     QGraphicsView, QGraphicsScene, QGraphicsRectItem, QGraphicsEllipseItem,
     QGraphicsTextItem, QGraphicsItem, QSplitter, QHeaderView, QMessageBox,
-    QLabel, QComboBox, QSpinBox, QCheckBox
+    QLabel, QComboBox, QSpinBox, QCheckBox, QFrame
 )
 from PyQt6.QtGui import QPixmap, QImage, QPen, QBrush, QColor, QFont, QPainter
 from PyQt6.QtCore import Qt, QRectF, QPointF
@@ -23,105 +23,186 @@ except Exception:
 GDT_TYPES = ["DIST", "DIA", "TP", "PERP", "PAR", "FLAT", "PROF", "CONC", "RAD", "ANG"]
 
 
-def detect_gdt_symbol_from_image(img_arr: np.ndarray) -> str:
+def detect_fcf_box_and_symbol(img_arr: np.ndarray):
+    """
+    Goruntude GD&T Kontrol Cercevesini (FCF) bulur.
+    Geri donus: (fcf_y_top, fcf_y_bottom, gdt_symbol)
+    Eger cerceve yoksa (None, None, "") doner.
+    """
     try:
         if img_arr is None or img_arr.size == 0:
-            return ""
+            return None, None, ""
         gray = np.mean(img_arr, axis=2) if img_arr.ndim == 3 else img_arr.astype(float)
-        binary = (gray < 180).astype(np.uint8)
+        binary = (gray < 185).astype(np.uint8)
         h, w = binary.shape
-        if h < 12 or w < 20:
-            return ""
+        if h < 14 or w < 24:
+            return None, None, ""
 
-        col_sums = np.sum(binary, axis=0)
-        v_lines = np.where(col_sums > h * 0.65)[0]
-        if len(v_lines) < 2:
-            return ""
+        # Yatay uzun cizgileri bul (FCF ust ve alt kenarlari)
+        row_sums = np.sum(binary, axis=1)
+        long_h = np.where(row_sums > w * 0.35)[0]
+        if len(long_h) < 2:
+            return None, None, ""
 
-        x_start = int(v_lines[0]) + 2
-        x_end = x_start
-        for x in v_lines:
-            if x > x_start + int(h * 0.55):
-                x_end = int(x) - 2
-                break
-        if x_end <= x_start + 5:
-            return ""
+        # Birbirine yakin yatay pikselleri grupla
+        h_bars = []
+        grp = [int(long_h[0])]
+        for y in long_h[1:]:
+            if int(y) - grp[-1] <= 3:
+                grp.append(int(y))
+            else:
+                h_bars.append(int(np.mean(grp)))
+                grp = [int(y)]
+        h_bars.append(int(np.mean(grp)))
 
-        row_sums = np.sum(binary[:, x_start:x_end], axis=1)
-        h_lines = np.where(row_sums > (x_end - x_start) * 0.65)[0]
-        y_start = int(h_lines[0]) + 2 if len(h_lines) > 0 else 2
-        y_end = int(h_lines[-1]) - 2 if len(h_lines) > 1 else h - 2
-        if y_end <= y_start + 5:
-            return ""
+        if len(h_bars) < 2:
+            return None, None, ""
 
-        cell = binary[y_start:y_end, x_start:x_end]
-        ch, cw = cell.shape
-        if ch < 6 or cw < 6 or np.sum(cell) < 5:
-            return ""
+        # En belirgin FCF yatay ciftini bul (aralarinda makul yukseklik olan)
+        fcf_y1, fcf_y2 = None, None
+        for i in range(len(h_bars) - 1):
+            y1 = h_bars[i]
+            y2 = h_bars[i + 1]
+            if 14 <= (y2 - y1) <= h * 0.85:
+                # Bu aralikta dikey bolme cizgileri var mi kontrol et
+                sub_bin = binary[y1:y2 + 1, :]
+                col_sums = np.sum(sub_bin, axis=0)
+                v_cols = np.where(col_sums > (y2 - y1) * 0.72)[0]
+                if len(v_cols) >= 2:
+                    fcf_y1, fcf_y2 = y1, y2
+                    break
 
-        bottom_band = np.sum(cell[int(ch * 0.72):, :], axis=1)
-        has_bottom_bar = np.max(bottom_band) > cw * 0.55 if len(bottom_band) > 0 else False
+        if fcf_y1 is None or fcf_y2 is None:
+            return None, None, ""
 
-        mid_col_band = np.sum(cell[:, int(cw * 0.38):int(cw * 0.62)], axis=0)
-        has_mid_vertical = np.max(mid_col_band) > ch * 0.55 if len(mid_col_band) > 0 else False
+        # Dikey bolme cizgilerini grupla
+        sub_bin = binary[fcf_y1:fcf_y2 + 1, :]
+        col_sums = np.sum(sub_bin, axis=0)
+        v_raw = np.where(col_sums > (fcf_y2 - fcf_y1) * 0.72)[0]
+        v_bars = []
+        v_grp = [int(v_raw[0])]
+        for x in v_raw[1:]:
+            if int(x) - v_grp[-1] <= 3:
+                v_grp.append(int(x))
+            else:
+                v_bars.append(int(np.mean(v_grp)))
+                v_grp = [int(x)]
+        v_bars.append(int(np.mean(v_grp)))
 
-        mid_row_band = np.sum(cell[int(ch * 0.38):int(ch * 0.62), :], axis=1)
-        has_mid_horizontal = np.max(mid_row_band) > cw * 0.55 if len(mid_row_band) > 0 else False
+        if len(v_bars) < 2:
+            return fcf_y1, fcf_y2, ""
 
-        if has_bottom_bar and has_mid_vertical:
-            return "PERP"
-        if has_bottom_bar and not has_mid_vertical:
-            return "FLAT"
-        if has_mid_vertical and has_mid_horizontal and not has_bottom_bar:
-            return "TP"
+        # Ilk kutucugun icini kirp (sembol bolgesi)
+        x1 = v_bars[0] + 3
+        x2 = v_bars[1] - 3
+        y1 = fcf_y1 + 3
+        y2 = fcf_y2 - 3
+        if x2 <= x1 + 5 or y2 <= y1 + 5:
+            return fcf_y1, fcf_y2, ""
 
-        if not has_bottom_bar and not has_mid_horizontal:
-            diag_score = 0
-            for offset in range(-cw // 3, cw // 3):
-                diag = np.diagonal(cell, offset=offset)
-                if len(diag) > ch * 0.5 and np.sum(diag) > len(diag) * 0.65:
-                    diag_score += 1
-            if diag_score >= 2:
-                return "PAR"
+        cell = binary[y1:y2, x1:x2]
+        # Bos kenarlari kirp (tight bounding box)
+        ys, xs = np.where(cell > 0)
+        if len(ys) < 6 or len(xs) < 6:
+            return fcf_y1, fcf_y2, ""
+        sym = cell[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        sh, sw = sym.shape
+        if sh < 5 or sw < 5:
+            return fcf_y1, fcf_y2, ""
 
-        center_val = cell[ch // 2, cw // 2]
-        if center_val == 0 and has_mid_vertical and has_mid_horizontal:
-            return "CONC"
+        # Geometrik ozellik cikarimi
+        bottom_row = np.sum(sym[int(sh * 0.78):, :], axis=1)
+        has_bottom = (np.max(bottom_row) > sw * 0.65) if len(bottom_row) > 0 else False
 
-        return ""
+        top_row = np.sum(sym[:max(1, int(sh * 0.22)), :], axis=1)
+        has_top = (np.max(top_row) > sw * 0.65) if len(top_row) > 0 else False
+
+        mid_col = np.sum(sym[:, int(sw * 0.40):max(int(sw * 0.40) + 1, int(sw * 0.60))], axis=0)
+        has_mid_v = (np.max(mid_col) > sh * 0.65) if len(mid_col) > 0 else False
+
+        mid_row = np.sum(sym[int(sh * 0.40):max(int(sh * 0.40) + 1, int(sh * 0.60)), :], axis=1)
+        has_mid_h = (np.max(mid_row) > sw * 0.65) if len(mid_row) > 0 else False
+
+        # 1. Diklik (PERP): Alt yatay cizgi + orta dikey cizgi
+        if has_bottom and has_mid_v and not has_top:
+            return fcf_y1, fcf_y2, "PERP"
+
+        # 2. Yuzey Profili (PROF - yarim daire) vs Duzluk (FLAT - paralelkenar):
+        # Yarim dairede alt yatay taban vardir, ustte tek tepe noktasi daralir (ust genislik < sw * 0.45)
+        if has_bottom and not has_mid_v:
+            top_width = np.sum(sym[:max(1, int(sh * 0.25)), :]) / max(1, int(sh * 0.25))
+            if top_width < sw * 0.52:
+                return fcf_y1, fcf_y2, "PROF"
+            return fcf_y1, fcf_y2, "FLAT"
+
+        # 3. Konum (TP - arti ve daire): Orta dikey + orta yatay cizgi, alt taban yok
+        if has_mid_v and has_mid_h and not has_bottom and not has_top:
+            return fcf_y1, fcf_y2, "TP"
+
+        # 4. Paralellik (PAR - //): Taban ve orta yatay yok, egik paralel cizgiler
+        if not has_bottom and not has_mid_h:
+            return fcf_y1, fcf_y2, "PAR"
+
+        return fcf_y1, fcf_y2, ""
     except Exception:
+        return None, None, ""
+
+
+def normalize_metrology_text(text: str, is_gdt: bool = False) -> str:
+    """OCR kaynakli sembol hatalarini temizler."""
+    s = " ".join(text.replace("
+", " ").split())
+    if not s:
         return ""
+
+    # OCR'in Ø yerine okudugu 0 karakterini duzelt:
+    # Orn: "044.45" -> "Ø44.45", "0100" -> "Ø100", "8X08" -> "8X Ø8"
+    # Ondalikli 0.08 veya 0.15 gibi sayilara (0. ile baslayanlara) dokunma!
+    s = re.sub(r"(?:^|(?<=\s)|(?<=X)|(?<=x))0(?=[1-9]\d*(?:[.,]\d+)?)", "Ø", s)
+
+    if is_gdt:
+        # FCF icinde OCR'in diklik/sembol yerine okudugu bastaki tek '1', 'I', '|' karakterlerini sil
+        s = re.sub(r"^[1Il|/\]+\s*(?=[Ø0]?\d)", "", s)
+        # TP icinde OCR'in Ø0.1 yerine 00.1 veya 00.15 okudugu durumlari duzelt
+        s = re.sub(r"0(0[.,]\d+)", r"Ø", s)
+
+    return s
 
 
 def parse_tolerances(text_part: str):
+    """PC-DMIS kurallarina gore Nominal, +Tol ve -Tol ayristirir."""
     nominal, plus_tol, minus_tol = "", "", ""
 
+    # 1. Simetrik tolerans: 50 ±0.2 veya R3 ±0.8
     pm = re.search(r"(\d+(?:[.,]\d+)?)\s*[±]\s*(\d+(?:[.,]\d+)?)", text_part)
     if pm:
         nominal = pm.group(1).replace(",", ".")
         plus_tol = minus_tol = pm.group(2).replace(",", ".")
         return nominal, plus_tol, minus_tol
 
-    dual = re.search(
-        r"(\d+(?:[.,]\d+)?)\s*([+-]\s*\d+(?:[.,]\d+)?|0)\s*([+-]\s*\d+(?:[.,]\d+)?|0)",
-        text_part
-    )
-    if dual:
-        nominal = dual.group(1).replace(",", ".")
-        t1_str = dual.group(2).replace(" ", "").replace(",", ".")
-        t2_str = dual.group(3).replace(" ", "").replace(",", ".")
-        try:
-            v1 = float(t1_str)
-            v2 = float(t2_str)
-            upper = max(v1, v2)
-            lower = min(v1, v2)
-            plus_tol = f"{upper:g}"
-            minus_val = -lower if lower != 0 else 0.0
-            minus_tol = f"{minus_val:g}"
-            return nominal, plus_tol, minus_tol
-        except ValueError:
-            pass
+    # 2. Cift isaretli toleranslar (+0.15 -0.03 | +0.1 +0.05 | -0.1 -0.2 | +0.1 0)
+    # Once nominal sayiyi bul, sonra kalan kisimda iki tolerans degeri ara
+    nom_match = re.search(r"(?:[Ø⌀R]\s*)?(\d+(?:[.,]\d+)?)", text_part)
+    if nom_match:
+        nominal = nom_match.group(1).replace(",", ".")
+        rest = text_part[nom_match.end():]
+        tol_tokens = re.findall(r"([+-]\s*\d+(?:[.,]\d+)?|0)", rest)
+        if len(tol_tokens) >= 2:
+            try:
+                v1 = float(tol_tokens[0].replace(" ", "").replace(",", "."))
+                v2 = float(tol_tokens[1].replace(" ", "").replace(",", "."))
+                upper = max(v1, v2)
+                lower = min(v1, v2)
+                plus_tol = f"{upper:g}"
+                minus_val = -lower if lower != 0 else 0.0
+                minus_tol = f"{minus_val:g}"
+                return nominal, plus_tol, minus_tol
+            except ValueError:
+                pass
 
+    # 3. Tek sayi
+    if nominal:
+        return nominal, plus_tol, minus_tol
     num = re.search(r"(\d+(?:[.,]\d+)?)", text_part)
     if num:
         nominal = num.group(1).replace(",", ".")
@@ -129,10 +210,24 @@ def parse_tolerances(text_part: str):
 
 
 def extract_datums(text_part: str) -> str:
+    """Datum harflerini ayiklar, (M), (L), (S), (P) modifikatörlerini ayirir."""
     cleaned = re.sub(r"[ⓂⓁⓈⓅ]|\([MLSP]\)", " ", text_part)
+    # Tek basina duran M veya L harfi son karakterse ve onunde sayi varsa malzeme durumudur
+    cleaned = re.sub(r"(?<=\d)\s*[MLSP]", " ", cleaned)
     tokens = re.findall(r"([A-Z])", cleaned)
-    filtered = [d for d in tokens if d not in ("R", "X")]
+    filtered = [d for d in tokens if d not in ("R", "X", "M", "L", "S", "P")]
     return "-".join(dict.fromkeys(filtered)) if filtered else ""
+
+
+def detect_dimension_type(text: str) -> str:
+    up = text.upper()
+    if "Ø" in text or "⌀" in text or "DIA" in up:
+        return "DIA"
+    if re.search(r"(?:^|\s|\dX)R\s*\d", up):
+        return "RAD"
+    if "°" in text:
+        return "ANG"
+    return "DIST"
 
 
 def detect_gdt_from_text(text: str) -> str:
@@ -152,90 +247,83 @@ def detect_gdt_from_text(text: str) -> str:
     return ""
 
 
-def parse_metrology_entries(raw_lines: list, visual_gdt: str = "") -> list:
-    if not raw_lines:
-        raw_lines = [""]
-
+def build_metrology_entries(dim_text: str, gdt_text: str, visual_gdt: str) -> list:
+    """Olcu metni ve GD&T metninden 1 veya 2 (ana + _01) tablo kaydi olusturur."""
     entries = []
-    cleaned_lines = []
-    for line in raw_lines:
-        s = " ".join(line.replace("\n", " ").split())
-        if not s:
-            continue
-        s = re.sub(r"(?:^|(?<=\s)|(?<=X))0(?=[1-9]\d*(?:[.,]\d+)?)", "Ø", s)
-        if visual_gdt in ("PERP", "TP", "FLAT", "PAR", "CONC"):
-            s = re.sub(r"^[1Il|]\s*(?=[Ø0]\d)", "", s)
-        cleaned_lines.append(s)
+    dim_clean = normalize_metrology_text(dim_text, is_gdt=False)
+    gdt_clean = normalize_metrology_text(gdt_text, is_gdt=True)
 
-    if not cleaned_lines:
-        cleaned_lines = [""]
-
-    if len(cleaned_lines) >= 2:
-        line1 = cleaned_lines[0]
-        line2 = " ".join(cleaned_lines[1:])
-
-        t1 = "DIA" if ("Ø" in line1 or "⌀" in line1 or "DIA" in line1.upper()) else (
-            "RAD" if re.search(r"R\s*\d", line1.upper()) else (
-                "ANG" if "°" in line1 else "DIST"
-            )
-        )
-        nom1, p1, m1 = parse_tolerances(line1)
-        dat1 = extract_datums(line1)
+    # Durum 1: Hem olcu hem GD&T var (Orn: ustte Ø44.45 +0.15 -0.03, altta PERP 0.08 M A)
+    if dim_clean and gdt_clean:
+        d_type = detect_dimension_type(dim_clean)
+        nom1, p1, m1 = parse_tolerances(dim_clean)
+        dat1 = extract_datums(dim_clean)
         entries.append({
-            "raw": line1, "type": t1, "nominal": nom1,
+            "raw": dim_clean, "type": d_type, "nominal": nom1,
             "plus_tol": p1, "minus_tol": m1, "datum": dat1
         })
 
-        t2 = visual_gdt if visual_gdt else detect_gdt_from_text(line2)
-        if not t2:
-            t2 = "TP"
-        nom2, p2, m2 = parse_tolerances(line2)
+        g_type = visual_gdt if visual_gdt else detect_gdt_from_text(gdt_clean)
+        if not g_type:
+            g_type = "TP"
+        nom2, p2, m2 = parse_tolerances(gdt_clean)
         if nom2 and not p2:
             p2 = nom2
             nom2 = "0"
             m2 = "0"
-        dat2 = extract_datums(line2)
+        dat2 = extract_datums(gdt_clean)
         entries.append({
-            "raw": line2, "type": t2, "nominal": nom2,
+            "raw": gdt_clean, "type": g_type, "nominal": nom2,
             "plus_tol": p2, "minus_tol": m2, "datum": dat2
         })
         return entries
 
-    single = cleaned_lines[0]
-    gdt_type = visual_gdt if visual_gdt else detect_gdt_from_text(single)
-    if gdt_type:
-        nom, p_tol, m_tol = parse_tolerances(single)
+    # Durum 2: Sadece GD&T cercevesi secilmis
+    if gdt_clean and not dim_clean:
+        g_type = visual_gdt if visual_gdt else detect_gdt_from_text(gdt_clean)
+        if not g_type:
+            g_type = "TP"
+        nom, p_tol, m_tol = parse_tolerances(gdt_clean)
         if nom and not p_tol:
             p_tol = nom
             nom = "0"
             m_tol = "0"
-        dat = extract_datums(single)
+        dat = extract_datums(gdt_clean)
         entries.append({
-            "raw": single, "type": gdt_type, "nominal": nom,
+            "raw": gdt_clean, "type": g_type, "nominal": nom,
+            "plus_tol": p_tol, "minus_tol": m_tol, "datum": dat
+        })
+        return entries
+
+    # Durum 3: Sadece normal olcu secilmis (veya FCF tespit edilemedi ama metinde GD&T var)
+    text_only = dim_clean
+    g_type = visual_gdt if visual_gdt else detect_gdt_from_text(text_only)
+    if g_type:
+        nom, p_tol, m_tol = parse_tolerances(text_only)
+        if nom and not p_tol:
+            p_tol = nom
+            nom = "0"
+            m_tol = "0"
+        dat = extract_datums(text_only)
+        entries.append({
+            "raw": text_only, "type": g_type, "nominal": nom,
             "plus_tol": p_tol, "minus_tol": m_tol, "datum": dat
         })
     else:
-        m_type = "DIA" if ("Ø" in single or "⌀" in single or "DIA" in single.upper()) else (
-            "RAD" if re.search(r"R\s*\d", single.upper()) else (
-                "ANG" if "°" in single else "DIST"
-            )
-        )
-        nom, p_tol, m_tol = parse_tolerances(single)
-        dat = extract_datums(single)
+        d_type = detect_dimension_type(text_only)
+        nom, p_tol, m_tol = parse_tolerances(text_only)
+        dat = extract_datums(text_only)
         entries.append({
-            "raw": single, "type": m_type, "nominal": nom,
+            "raw": text_only, "type": d_type, "nominal": nom,
             "plus_tol": p_tol, "minus_tol": m_tol, "datum": dat
         })
     return entries
 
 
 class DraggableBalloonItem(QGraphicsEllipseItem):
-    def __init__(self, balloon_dict: dict, radius: float, on_move_callback):
+    def __init__(self, balloon_dict: dict, radius: float):
         super().__init__(-radius, -radius, radius * 2, radius * 2)
         self.balloon_dict = balloon_dict
-        self.radius = radius
-        self.on_move_callback = on_move_callback
-
         self.setBrush(QBrush(QColor(220, 0, 0)))
         self.setPen(QPen(QColor(255, 255, 255), 2))
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
@@ -249,16 +337,12 @@ class DraggableBalloonItem(QGraphicsEllipseItem):
         self.label.setFont(QFont("Arial", font_pt, QFont.Weight.Bold))
         t_rect = self.label.boundingRect()
         self.label.setPos(-t_rect.width() / 2, -t_rect.height() / 2)
-
         self.setPos(balloon_dict["cx"], balloon_dict["cy"])
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
-            pos = value
-            self.balloon_dict["cx"] = pos.x()
-            self.balloon_dict["cy"] = pos.y()
-            if self.on_move_callback:
-                self.on_move_callback()
+            self.balloon_dict["cx"] = value.x()
+            self.balloon_dict["cy"] = value.y()
         return super().itemChange(change, value)
 
 
@@ -347,8 +431,8 @@ class DrawingGraphicsView(QGraphicsView):
 class HBTCMMApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("HBT-CMM v2 | Teknik Resim Balonlama & PC-DMIS Metroloji İstasyonu")
-        self.resize(1500, 900)
+        self.setWindowTitle("HBT-CMM v3 | Teknik Resim Balonlama & PC-DMIS Metroloji İstasyonu")
+        self.resize(1520, 920)
         self.pdf_doc = None
         self.pdf_path = ""
         self.current_page_idx = 0
@@ -363,8 +447,16 @@ class HBTCMMApp(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(6, 4, 6, 6)
+        main_layout.setSpacing(4)
 
-        toolbar = QHBoxLayout()
+        # Sabit yukseklikli kompakt ust arac cubugu (gereksiz bosluk yok)
+        toolbar_frame = QFrame()
+        toolbar_frame.setFixedHeight(42)
+        toolbar = QHBoxLayout(toolbar_frame)
+        toolbar.setContentsMargins(2, 2, 2, 2)
+        toolbar.setSpacing(8)
+
         btn_open = QPushButton("PDF Yükle")
         btn_open.clicked.connect(self.open_pdf)
 
@@ -388,15 +480,15 @@ class HBTCMMApp(QMainWindow):
         self.chk_show_box.stateChanged.connect(self.redraw_scene)
 
         btn_csv = QPushButton("CSV İndir")
-        btn_csv.setStyleSheet("background-color: #1e7e34; color: white; font-weight: bold; padding: 6px 12px;")
+        btn_csv.setStyleSheet("background-color: #1e7e34; color: white; font-weight: bold; padding: 5px 12px;")
         btn_csv.clicked.connect(self.export_csv)
 
         btn_pdf = QPushButton("Balonlanmış PDF Kaydet")
-        btn_pdf.setStyleSheet("background-color: #c82333; color: white; font-weight: bold; padding: 6px 12px;")
+        btn_pdf.setStyleSheet("background-color: #c82333; color: white; font-weight: bold; padding: 5px 12px;")
         btn_pdf.clicked.connect(self.export_pdf)
 
-        info_lbl = QLabel("  Sol Tık Sürükle: Balonla | Balona Basılı Tut: Taşı | Tekerlek: Zoom | Sağ Tık: Kaydır")
-        info_lbl.setStyleSheet("color: #aaaaaa; font-style: italic;")
+        info_lbl = QLabel("Sol Tık Sürükle: Balonla | Balona Basılı Tut: Taşı | Tekerlek: Zoom | Sağ Tık: Kaydır")
+        info_lbl.setStyleSheet("color: #bbbbbb; font-style: italic;")
 
         for w in (
             btn_open, QLabel("Sayfa:"), self.page_combo, btn_undo, btn_del_sel,
@@ -404,7 +496,7 @@ class HBTCMMApp(QMainWindow):
         ):
             toolbar.addWidget(w)
         toolbar.addStretch()
-        main_layout.addLayout(toolbar)
+        main_layout.addWidget(toolbar_frame)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.view = DrawingGraphicsView(self)
@@ -413,21 +505,22 @@ class HBTCMMApp(QMainWindow):
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
         lbl_table = QLabel("Balonlanan Ölçüler (Tip açılır listeden seçilebilir, hücreler çift tıklanarak düzenlenebilir)")
-        lbl_table.setStyleSheet("font-weight: bold; padding: 4px;")
+        lbl_table.setStyleSheet("font-weight: bold; padding: 2px;")
         right_layout.addWidget(lbl_table)
 
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(["Balon", "Sayfa", "Ham Metin", "Tip", "Nominal", "+Tol", "-Tol", "Datum"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setStretchLastSection(True)
-        for col, width in enumerate([60, 48, 150, 75, 72, 62, 62]):
+        for col, width in enumerate([58, 45, 145, 78, 70, 60, 60]):
             self.table.setColumnWidth(col, width)
 
         right_layout.addWidget(self.table)
         splitter.addWidget(right_panel)
-        splitter.setSizes([930, 570])
-        main_layout.addWidget(splitter)
+        splitter.setSizes([950, 560])
+        main_layout.addWidget(splitter, stretch=1)
 
     def open_pdf(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Teknik Resim PDF Seçin", "", "PDF Dosyaları (*.pdf)")
@@ -476,19 +569,20 @@ class HBTCMMApp(QMainWindow):
         for b in self.balloons_by_page.get(self.current_page_idx, []):
             if show_box:
                 box_item = QGraphicsRectItem(b["rect"])
-                box_item.setPen(QPen(QColor(220, 0, 0, 150), 1.5))
+                box_item.setPen(QPen(QColor(220, 0, 0, 160), 1.5))
                 self.view.scene.addItem(box_item)
 
-            balloon_item = DraggableBalloonItem(b, radius, None)
+            balloon_item = DraggableBalloonItem(b, radius)
             self.view.scene.addItem(balloon_item)
 
-    def extract_lines_and_gdt(self, scene_rect: QRectF):
+    def extract_dim_and_gdt_texts(self, scene_rect: QRectF):
         page = self.pdf_doc.load_page(self.current_page_idx)
         pdf_rect = fitz.Rect(
             scene_rect.left() / self.scale_factor, scene_rect.top() / self.scale_factor,
             scene_rect.right() / self.scale_factor, scene_rect.bottom() / self.scale_factor,
         )
 
+        # Yuksek cozunurlukte kirpilmis goruntuden FCF sinirlari ve GD&T sembolu tespiti
         clip_pix = page.get_pixmap(dpi=400, clip=pdf_rect)
         img_arr = np.frombuffer(clip_pix.samples, dtype=np.uint8).reshape(
             clip_pix.height, clip_pix.width, clip_pix.n
@@ -496,36 +590,42 @@ class HBTCMMApp(QMainWindow):
         if clip_pix.n == 4:
             img_arr = img_arr[:, :, :3]
 
-        visual_gdt = detect_gdt_symbol_from_image(img_arr)
+        fcf_y1, fcf_y2, visual_gdt = detect_fcf_box_and_symbol(img_arr)
 
-        vec_text = page.get_text("text", clip=pdf_rect).strip()
-        if vec_text:
-            lines = [ln.strip() for ln in vec_text.splitlines() if ln.strip()]
-            return lines, visual_gdt
+        # 1. Vektorel PDF metni varsa kelime/blok bazli Y koordinati ile ayir
+        words = page.get_text("words", clip=pdf_rect)
+        if words:
+            # words -> (x0, y0, x1, y1, "word", block, line, word_no)
+            scale_400 = 400.0 / 72.0
+            dim_words = []
+            gdt_words = []
+            for w in sorted(words, key=lambda item: (round(item[1], 1), item[0])):
+                wy_center_400 = ((w[1] + w[3]) / 2.0 - pdf_rect.y0) * scale_400
+                if fcf_y1 is not None and fcf_y2 is not None and (fcf_y1 - 4 <= wy_center_400 <= fcf_y2 + 4):
+                    gdt_words.append(w[4])
+                else:
+                    dim_words.append(w[4])
+            return " ".join(dim_words), " ".join(gdt_words), visual_gdt
 
+        # 2. OCR ile oku ve FCF Y-sinirlarina gore olcu / GD&T olarak ayir
         if OCR_ENGINE is not None:
             result, _ = OCR_ENGINE(img_arr)
             if result:
-                sorted_res = sorted(result, key=lambda r: r[0][0][1])
-                grouped_lines = []
-                current_y = None
-                current_texts = []
+                dim_tokens = []
+                gdt_tokens = []
+                # Soldan saga ve yukaridan asagiya makul sirada birlestir
+                sorted_res = sorted(result, key=lambda r: (int(r[0][0][1] // 12), r[0][0][0]))
                 for item in sorted_res:
-                    y_top = item[0][0][1]
+                    box = item[0]
                     txt = item[1].strip()
-                    if current_y is None or abs(y_top - current_y) < 18:
-                        current_texts.append(txt)
-                        if current_y is None:
-                            current_y = y_top
+                    y_center = (box[0][1] + box[2][1]) / 2.0
+                    if fcf_y1 is not None and fcf_y2 is not None and (fcf_y1 - 5 <= y_center <= fcf_y2 + 5):
+                        gdt_tokens.append(txt)
                     else:
-                        grouped_lines.append(" ".join(current_texts))
-                        current_texts = [txt]
-                        current_y = y_top
-                if current_texts:
-                    grouped_lines.append(" ".join(current_texts))
-                return grouped_lines, visual_gdt
+                        dim_tokens.append(txt)
+                return " ".join(dim_tokens), " ".join(gdt_tokens), visual_gdt
 
-        return [], visual_gdt
+        return "", "", visual_gdt
 
     def renumber_all_balloons(self):
         counter = 1
@@ -538,8 +638,8 @@ class HBTCMMApp(QMainWindow):
 
     def add_balloon_from_rect(self, scene_rect: QRectF):
         self.sync_table_to_data()
-        lines, visual_gdt = self.extract_lines_and_gdt(scene_rect)
-        entries = parse_metrology_entries(lines, visual_gdt)
+        dim_text, gdt_text, visual_gdt = self.extract_dim_and_gdt_texts(scene_rect)
+        entries = build_metrology_entries(dim_text, gdt_text, visual_gdt)
 
         radius = float(self.size_spin.value())
         cx = max(radius + 2, scene_rect.left() - radius * 0.7)
@@ -602,8 +702,9 @@ class HBTCMMApp(QMainWindow):
                     combo = QComboBox()
                     combo.addItems(GDT_TYPES)
                     curr_t = sub.get("type", "DIST")
-                    if curr_t in GDT_TYPES:
-                        combo.setCurrentText(curr_t)
+                    idx_t = combo.findText(curr_t)
+                    if idx_t >= 0:
+                        combo.setCurrentIndex(idx_t)
                     self.table.setCellWidget(row, 3, combo)
 
                     for c_offset, k in enumerate(("nominal", "plus_tol", "minus_tol", "datum")):
